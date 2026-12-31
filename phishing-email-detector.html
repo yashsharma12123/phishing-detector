@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Phishing Email Detector</title>
+<meta name="claude:search" content="A phishing email analyzer. Paste a raw email to check its headers, links and domains and get a risk score with reasons. Useful for CEH study of social engineering.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light;--bg:#eef1f5;--card:#fff;--ink:#17233a;--mute:#56627a;--line:#c9d1de;--accent:#2447b5;--hi:#b3261e;--med:#8a5a00;--ok:#17693f}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#101828;--card:#19233a;--ink:#e8edf7;--mute:#a3aec6;--line:#33405c;--accent:#8fa8ff;--hi:#ff8a80;--med:#f2bd52;--ok:#6fd39b}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101828;--card:#19233a;--ink:#e8edf7;--mute:#a3aec6;--line:#33405c;--accent:#8fa8ff;--hi:#ff8a80;--med:#f2bd52;--ok:#6fd39b}
+*{box-sizing:border-box}html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:24px 16px}
+h1{margin:0;font-size:1.8rem}h2{font-size:1.1rem;margin:24px 0 8px}p{color:var(--mute);margin:6px 0 14px}
+textarea{width:100%;height:240px;padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:13px/1.5 ui-monospace,monospace}
+button{margin:8px 8px 0 0;padding:9px 16px;border-radius:6px;border:1px solid var(--accent);background:transparent;color:var(--accent);font:inherit;cursor:pointer}
+button.go{background:var(--accent);color:var(--card)}
+#score{font-size:2rem;font-weight:700}
+.bar{height:14px;background:var(--line);border-radius:7px;overflow:hidden}.bar i{display:block;height:100%}
+ul{list-style:none;padding:0;margin:0}
+li{background:var(--card);border-left:5px solid var(--line);padding:9px 12px;margin-bottom:6px;overflow-wrap:anywhere}
+li small{display:block;color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+<h1>Phishing Email Detector</h1>
+<p>Paste the raw message, including headers (in Gmail: “Show original”). It is analyzed in your browser, and links are never opened.</p>
+<textarea id="raw" aria-label="Raw email"></textarea>
+<button class="go" id="run">Analyze email</button><button id="bad">Load phishing sample</button><button id="good">Load safe sample</button>
+<div id="out" aria-live="polite"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+// Edit these lists for your organisation
+const BRANDS={paypal:['paypal.com'],microsoft:['microsoft.com','microsoftonline.com','live.com'],google:['google.com','gmail.com'],amazon:['amazon.com','amazon.in'],apple:['apple.com','icloud.com'],netflix:['netflix.com'],examplebank:['examplebank.com']};
+const RISKY=/\.(zip|mov|top|xyz|tk|ml|ga|cf|gq|click|work|country|icu|cam|rest)$/;
+const SHORT=['bit.ly','tinyurl.com','t.co','goo.gl','is.gd','ow.ly','cutt.ly','rb.gy'];
+const FREE=['gmail.com','yahoo.com','outlook.com','hotmail.com','proton.me'];
+const root=h=>{const p=h.split('.');return p.slice(/\.(co|com|org|net|gov|ac)\.[a-z]{2}$/.test(h)?-3:-2).join('.')};
+const addr=s=>((s||'').match(/[\w.+-]+@([\w.-]+)/)||[])[1]?.toLowerCase()||'';
+const norm=s=>s.replace(/rn/g,'m').replace(/vv/g,'w').replace(/0/g,'o').replace(/1/g,'l').replace(/3/g,'e').replace(/5/g,'s').replace(/-/g,'');
+function near(a,b){if(a===b||Math.abs(a.length-b.length)>1)return false;let i=0;while(a[i]===b[i])i++;return[[1,1],[1,0],[0,1]].some(([x,y])=>a.slice(i+x)===b.slice(i+y))}
+function reputation(host,add,where){
+ const r=root(host),name=r.split('.')[0];
+ if(Object.values(BRANDS).flat().includes(r))return;
+ if(/^\d{1,3}(\.\d{1,3}){3}$/.test(host))return add(25,where+' uses a raw IP address',host);
+ for(const b in BRANDS){
+  if(norm(name)===b&&name!==b||near(name,b)){add(30,where+' looks like a '+b+' lookalike',host);break}
+  if(norm(host).includes(b)){add(25,where+' uses the name “'+b+'” on an unofficial domain',host);break}
+ }
+ if(RISKY.test(host))add(12,where+' uses a frequently abused domain ending',host);
+ if(host.includes('xn--')||/[^\x00-\x7f]/.test(host))add(25,where+' uses internationalised characters (possible homograph)',host);
+ if((host.match(/-/g)||[]).length>2||host.split('.').length>4)add(8,where+' has an unusually complex domain',host);
+}
+function analyze(raw){
+ const found=new Map(),add=(pts,title,detail)=>found.set(title+detail,{pts,title,detail});
+ const text=raw.replace(/\r/g,''),cut=text.indexOf('\n\n');
+ const head=(cut<0?text:text.slice(0,cut)).replace(/\n[ \t]+/g,' ');
+ let body=cut<0?'':text.slice(cut+2);
+ body=body.replace(/=\n/g,'').replace(/=([0-9A-F]{2})/g,(m,h)=>String.fromCharCode(parseInt(h,16)));
+ const get=n=>(head.match(new RegExp('^'+n+':(.*)$','im'))||[])[1]?.trim()||'';
+ // Headers
+ const from=get('From'),fd=addr(from),auth=get('Authentication-Results').toLowerCase()+' '+get('Received-SPF').toLowerCase();
+ if(!fd)add(10,'No readable From address','Paste the full headers for a reliable result');
+ for(const [h,p] of [['Reply-To',18],['Return-Path',10]]){const d=addr(get(h));if(d&&fd&&root(d)!==root(fd))add(p,h+' domain differs from From',d+' vs '+fd)}
+ for(const [k,p] of [['spf',18],['dkim',18],['dmarc',22]]){
+  const v=(auth.match(new RegExp(k+'=(\\w+)'))||[])[1]||(k==='spf'?(get('Received-SPF').match(/^\w+/)||[])[0]?.toLowerCase():'');
+  if(/fail/.test(v||''))add(p,k.toUpperCase()+' check failed','Result: '+v);
+  else if(v!=='pass')add(3,k.toUpperCase()+' not confirmed','Result: '+(v||'not present'));
+ }
+ const display=from.split('<')[0].toLowerCase().replace(/[^a-z]/g,'');
+ for(const b in BRANDS)if(fd&&display.includes(b)&&!BRANDS[b].includes(root(fd)))add(22,'Display name claims to be '+b,'Actual sender domain: '+fd);
+ if(fd){reputation(fd,add,'Sender');if(FREE.includes(fd)&&/bank|support|security|admin|team|helpdesk/.test(display))add(15,'Official-sounding name on a free mail account',fd)}
+ // URLs
+ const links=[...body.matchAll(/<a\b[^>]*href=["']?([^"' >]+)[^>]*>([\s\S]*?)<\/a>/gi)];
+ for(const [,href,label] of links){
+  const shown=label.replace(/<[^>]+>/g,'').match(/(?:https?:\/\/)?((?:[\w-]+\.)+[a-z]{2,})/i);
+  try{const h=new URL(href).hostname;if(shown&&root(shown[1].toLowerCase())!==root(h))add(30,'Link text shows one site but goes to another',shown[1]+' goes to '+h)}catch(e){}
+ }
+ const urls=[...new Set(body.match(/https?:\/\/[^\s"'<>)]+/gi)||[])];
+ for(const u of urls){try{
+  const x=new URL(u),h=x.hostname;
+  reputation(h,add,'Link');
+  if(x.username)add(25,'Link hides its real host behind “@”',h);
+  if(x.protocol==='http:')add(8,'Link is not encrypted (HTTP)',h);
+  if(SHORT.includes(h))add(15,'Shortened link hides the destination',h);
+  if(u.length>100)add(5,'Very long link',h);
+ }catch(e){add(5,'Malformed link',u.replace(/^http/i,'hxxp'))}}
+ // Social engineering language
+ const words=get('Subject')+' '+body.replace(/<[^>]+>/g,' ');
+ for(const [re,p,t] of [[/urgent|immediately|within \d+ hours|suspended|locked|final notice/i,10,'Urgency or fear'],[/verify your|confirm your|password|log ?in|otp|cvv/i,10,'Asks for credentials or verification'],[/you have won|lottery|refund|prize|gift card|wire transfer/i,10,'Money lure or payment request'],[/dear (customer|user|member|sir|account holder)/i,5,'Generic greeting']]){const m=words.match(re);if(m)add(p,t,'Matched “'+m[0]+'”')}
+ const file=text.match(/filename="?[^"\n]+\.(exe|scr|js|vbs|bat|iso|img|html?|docm|xlsm|lnk)\b/i);
+ if(file)add(25,'Risky attachment type','.'+file[1]);
+ const list=[...found.values()].sort((a,b)=>b.pts-a.pts);
+ return{list,urls,score:Math.min(100,list.reduce((s,f)=>s+f.pts,0))};
+}
+function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent.append(e);return e}
+$('run').onclick=()=>{
+ const out=$('out');out.textContent='';
+ if(!$('raw').value.trim())return el('p','Paste an email or load a sample first.',out);
+ const {list,urls,score}=analyze($('raw').value);
+ const [level,c,advice]=score>=75?['Critical','hi','Do not click or reply. Report it to your security team.']:score>=50?['High','hi','Treat as phishing until the sender is verified another way.']:score>=25?['Suspicious','med','Verify with the sender through a known channel.']:['Low','ok','Few warning signs, which does not prove the email is safe.'];
+ el('h2','Risk score',out);
+ el('div',score+'/100, '+level,out).id='score';
+ const bar=el('div','',out);bar.className='bar';const i=el('i','',bar);i.style.width=score+'%';i.style.background=`var(--${c})`;
+ el('p',advice,out);
+ el('h2','Findings',out);const ul=el('ul','',out);
+ for(const f of list){const li=el('li',f.title+' (+'+f.pts+')',ul);li.style.borderColor=`var(--${f.pts>=18?'hi':f.pts>=8?'med':'line'})`;el('small',f.detail,li)}
+ if(!list.length)el('li','No indicators found.',ul);
+ if(urls.length){el('h2','Links, defanged',out);const l=el('ul','',out);urls.forEach(u=>el('li',u.replace(/^http/i,'hxxp').replace(/\./g,'[.]'),l))}
+ out.scrollIntoView();
+};
+const load=s=>{$('raw').value=s;$('run').click()};
+$('bad').onclick=()=>load(`From: "ExampleBank Security" <alert@examp1ebank.xyz>
+Reply-To: recover@mailbox.example
+Subject: Urgent: your account is suspended
+Authentication-Results: mx.example.net; spf=fail; dkim=none; dmarc=fail
+Content-Type: text/html
+
+<p>Dear customer, verify your password within 24 hours.</p>
+<a href="http://examplebank.verify-login.top/session">https://www.examplebank.com/login</a>`);
+$('good').onclick=()=>load(`From: Priya <priya@company.example>
+Return-Path: <priya@company.example>
+Subject: Notes from today
+Authentication-Results: mx.company.example; spf=pass; dkim=pass; dmarc=pass
+
+Hi, the notes are at https://docs.company.example/notes. Thanks!`);
+</script>
+</body>
+</html>
