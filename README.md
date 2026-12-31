@@ -1,10 +1,13 @@
-Option 1: open it directly
+Option 1: 
+open it directly
 
 bash
 cd ~/Downloads
 firefox phishing-email-detector.html
 
-Option 2: run it on a local web server 
+Option 2: 
+run it on a local web server 
+
 bash
 mkdir -p ~/phishing-detector
 cp ~/Downloads/phishing-email-detector.html ~/phishing-detector/index.html
